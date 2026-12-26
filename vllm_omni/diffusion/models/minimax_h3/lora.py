@@ -228,9 +228,16 @@ class _TurboTensors:
 
     tensors: dict[str, torch.Tensor]
     alpha: float | None
-    """Alpha the rank-128 pairs store per target; ``None`` when they store none."""
+    """Alpha the main pairs store per target; ``None`` when they store none."""
     adaln: dict[str, tuple[int, float]]
     """Native module name to ``(rank, alpha)`` for the AdaLN pairs, if any."""
+    main_rank: int | None = None
+    """Rank of the attention/MLP pairs declared by the artifact.
+
+    Published LightX2V artifacts use 128 (``_TURBO_RANK``); the Turbo-Fusion
+    release uses 320. Read from the tensors so PEFT scaling (alpha/rank) stays
+    correct instead of being inflated by the constant.
+    """
 
 
 def _read_turbo_alpha(checkpoint, name: str) -> float:
@@ -252,6 +259,7 @@ def _validate_and_convert_tensors(checkpoint, *, require_adaln: bool) -> _TurboT
     alphas: dict[str, float] = {}
     adaln_ranks: dict[str, dict[str, int]] = {}
     adaln_raw_targets: dict[str, str] = {}
+    main_ranks: set[int] = set()
     for name in checkpoint.keys():
         if name.endswith(_LORA_A_SUFFIX):
             raw_target = name[: -len(_LORA_A_SUFFIX)]
@@ -293,7 +301,10 @@ def _validate_and_convert_tensors(checkpoint, *, require_adaln: bool) -> _TurboT
             if suffix is None:
                 raise ValueError(f"MiniMax-H3 Turbo LoRA contains unsupported target: {raw_target}")
             input_dim, output_dim = _TURBO_TARGET_DIMS[suffix]
-            rank = _TURBO_RANK
+            # Rank comes from the artifact, not the constant: published files
+            # are rank-128, the Turbo-Fusion release is rank-320.
+            rank = int(tensor.shape[0 if side == "a" else 1])
+            main_ranks.add(rank)
         expected_shape = (rank, input_dim) if side == "a" else (output_dim, rank)
         if tuple(tensor.shape) != expected_shape:
             raise ValueError(
@@ -344,8 +355,11 @@ def _validate_and_convert_tensors(checkpoint, *, require_adaln: bool) -> _TurboT
         if len(shared) != 1:
             raise ValueError(f"MiniMax-H3 Turbo rank-{_TURBO_RANK} pairs must share one alpha, got {sorted(shared)}")
         (alpha,) = shared
+    if len(main_ranks) > 1:
+        raise ValueError(f"MiniMax-H3 Turbo main pairs disagree on their rank: {sorted(main_ranks)}")
+    (main_rank,) = main_ranks or (None,)
     adaln = {target: (ranks["a"], alphas[adaln_raw_targets[target]]) for target, ranks in adaln_ranks.items()}
-    return _TurboTensors(tensors=tensors, alpha=alpha, adaln=adaln)
+    return _TurboTensors(tensors=tensors, alpha=alpha, adaln=adaln, main_rank=main_rank)
 
 
 def _pack_h3_turbo_fc1(lora_model: LoRAModel) -> None:
@@ -387,7 +401,7 @@ def load_minimax_h3_turbo_lora(
         # error; a declaration naming a different format is.
         metadata = checkpoint.metadata() or {}
         declared_format = metadata.get("key_format")
-        if declared_format not in (None, "minimax-h3-diffusers"):
+        if declared_format not in (None, "minimax-h3-diffusers", "preserve"):
             raise ValueError(
                 f"{lora_file.name} declares key_format={declared_format!r}, expected 'minimax-h3-diffusers'"
             )
@@ -426,6 +440,10 @@ def load_minimax_h3_turbo_lora(
                 f"alpha={converted.alpha:g} on its rank-{spec.rank} tensors"
             )
         spec = replace(spec, alpha=converted.alpha)
+    if converted.main_rank is not None:
+        # Feed the artifact's real rank into PEFTHelper (r=): scaling is
+        # alpha/r, so leaving the constant here would mis-scale fusion files.
+        spec = replace(spec, rank=converted.main_rank)
     elif raw_alpha is None:
         logger.warning(
             "MiniMax-H3 Turbo artifact %s declares no alpha; using the LightX2V reference "
